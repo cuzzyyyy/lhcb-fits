@@ -1,10 +1,14 @@
-*.root
-*.png
-*.pdf
-*.yml
-*.ipynb
+# Dane i generowane artefakty (pliki .root, modele, wykresy)
+data/
+outputs/
+archive/legacy_plots/
+
+# Literatura i duze dokumenty referencyjne
+docs/
+
+# Python / IDE / macOS
 __pycache__/
-bkgcat/
-fity/
+*.py[cod]
+.ipynb_checkpoints/
 .vscode/
 .DS_Store

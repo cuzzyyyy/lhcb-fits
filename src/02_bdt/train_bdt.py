@@ -1,7 +1,7 @@
-import os
+import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
-import uproot
 import matplotlib.pyplot as plt
 from scipy.stats import (
     ks_2samp,
@@ -9,38 +9,17 @@ from scipy.stats import (
 from sklearn.metrics import roc_auc_score, roc_curve  # krzywa ROC i pole pod nia (AUC)
 from xgboost import XGBClassifier  # implementacja Gradient Boosted Decision Trees
 
-# tworzymy foldery na wykresy i zapisane modele; exist_ok=True nie rzuca bledu jesli juz istnieja
-os.makedirs("bdt_plots", exist_ok=True)
-os.makedirs("bdt_models", exist_ok=True)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common.config import (
+    BDT_PLOTS_DIR,
+    BDT_TRACK_CONFIGS as TRACK_CONFIGS,
+    MODELS_DIR,
+)
+from common.features import get_feature_cols, load_and_engineer
 
 # dolna granica czystego sidebandu tla [MeV]
 # odcinamy rejon 5417-5480 MeV, gdzie siedza jeszcze tla fizyczne (mis-ID) i ogon sygnalu
 BKG_BM_MIN = 5480.0
-
-# slownik mapujacy kategorie sladow (DD/LL) i parzystosc (even/odd) na konkretne pliki .root
-# DD i LL trenowane sa osobno, bo maja inna rozdzielczosc wierzcholka KS0 i inne rozklady IPCHI2
-TRACK_CONFIGS = {
-    "DD": {
-        "even": {
-            "sig": "sig_all_vars_DD_even.root",
-            "bkg": "bkg_sampled_all_vars_DD_2024_even.root",
-        },
-        "odd": {
-            "sig": "sig_all_vars_DD_odd.root",
-            "bkg": "bkg_sampled_all_vars_DD_2024_odd.root",
-        },
-    },
-    "LL": {
-        "even": {
-            "sig": "sig_all_vars_LL_even.root",
-            "bkg": "bkg_sampled_all_vars_LL_2024_even.root",
-        },
-        "odd": {
-            "sig": "sig_all_vars_LL_odd.root",
-            "bkg": "bkg_sampled_all_vars_LL_2024_odd.root",
-        },
-    },
-}
 
 # robocze estymacje liczby zdarzen sygnalu (S) i tla (B) w oknie sygnalowym PRZED cieciem BDT
 # potrzebne wylacznie do skanu FOM - bez realistycznego stosunku S/B optymalny prog ciecia bedzie zafalszowany
@@ -48,134 +27,6 @@ EXPECTED_YIELDS = {
     "DD": {"n_sig": 500.0, "n_bkg": 15000.0},
     "LL": {"n_sig": 500.0, "n_bkg": 10000.0},
 }
-
-# lista surowych galezi do wyciagniecia z DecayTree (oszczedza RAM i czas wzgledem wczytywania calego drzewa)
-# celowo brak tu jakichkolwiek zmiennych prawdy MC (*_TRUE*, *_BKGCAT) i zmiennych PID
-RAW_BRANCHES = [
-    # masy wczytujemy TYLKO do kontroli korelacji i testu mass sculpting - nigdy nie wchodza do macierzy X
-    "B_M",
-    "D_M",
-    # gotowe zmienne wyliczone juz wczesniej w n-tuplach
-    "MIN_H_PT",
-    "MAX_H_PROBNN_GHOST",
-    "KS0_LOG_OWNPVVDRHO",
-    "KS0_LOG_OWNPV_CHI2NDOF",
-    "KS0_ETA",
-    "MIN_Pi_KS0_PT",
-    # kinematyka i geometria wierzcholka matki (Bs)
-    "B_PT",
-    "B_ENDV_CHI2NDOF",
-    "B_OWNPV_IPCHI2",
-    "B_OWNPV_FDCHI2",
-    "B_OWNPV_DIRA",
-    "B_MAXDOCACHI2",
-    "B_DTF_PV_CHI2DOF",
-    # geometria czastek posrednich (Ds i KS0) wzgledem wierzcholka rozpadu Bs (ORIVX)
-    "D_PT",
-    "D_ENDV_CHI2NDOF",
-    "B_D_FDCHI2_ORIVX",
-    "B_D_DIRA_ORIVX",
-    "KS0_PT",
-    "KS0_ENDV_CHI2NDOF",
-    "B_KS0_FDCHI2_ORIVX",
-    "B_KS0_DIRA_ORIVX",
-    # kinematyka, jakosc i oderwanie od PV dla sladow potomnych
-    "Pi_Bachelor_PT",
-    "Pi_Bachelor_OWNPV_IPCHI2",
-    "Pi_Bachelor_PROBNN_GHOST",
-    "H1_OWNPV_IPCHI2",
-    "H2_OWNPV_IPCHI2",
-    "H3_OWNPV_IPCHI2",
-]
-
-
-def safe_log(arr):
-    # rzutujemy na float64, zeby uniknac problemow z float32/int przy logarytmowaniu
-    arr = np.asarray(arr, dtype=np.float64)
-    # tworzymy tablice wynikowa wypelniona NaN o tym samym ksztalcie co wejscie
-    out = np.full_like(arr, np.nan, dtype=np.float64)
-    # logarytm liczymy TYLKO tam, gdzie arr > 0 (omijamy zera i wartosci bledne typu -999 bez RuntimeWarning)
-    # wartosci <= 0 zostaja jako NaN - XGBoost podczas treningu sam uczy sie, w ktora galaz kierowac brakujace dane
-    mask = arr > 0
-    out[mask] = np.log(arr[mask])
-    return out
-
-
-def transform_dira(arr):
-    # DIRA to cosinus kata miedzy pedem a wektorem lotu; dla prawdziwego Bs zbija sie w [0.9999, 1.0]
-    # nieliniowa transformacja -sign(x)*ln(1-|x|) rozciaga okolice jedynki, ulatwiajac drzewom stabilne podzialy
-    arr = np.asarray(arr, dtype=np.float64)
-    # przycinamy |arr| do 1 - 1e-12, zeby nigdy nie policzyc ln(0) = -inf (np. gdy cosinus zaokraglil sie do 1.0)
-    clipped = np.clip(np.abs(arr), 0.0, 1.0 - 1e-12)
-    return -np.sign(arr) * np.log(1.0 - clipped)
-
-
-def load_and_engineer(file_path, label, tree_name="DecayTree", bkg_bm_min=None):
-    # context manager 'with' gwarantuje poprawne zamkniecie pliku .root po wyjsciu z bloku
-    with uproot.open(file_path) as f:
-        tree = f[tree_name]
-        # sprawdzamy z gory, czy wszystkie wymagane galezie istnieja (fail-fast zamiast dziwnego bledu dalej)
-        available = set(tree.keys())
-        missing = [b for b in RAW_BRANCHES if b not in available]
-        if missing:
-            raise KeyError(f"brak galezi w {file_path}: {missing}")
-        # wczytujemy tylko wybrane kolumny bezposrednio jako pandas DataFrame
-        raw = tree.arrays(RAW_BRANCHES, library="pd")
-
-    # jesli to tlo (label == 0) i podalismy dolny prog masy, odcinamy brudny poczatek sidebandu
-    # reset_index(drop=True) porzadkuje indeksy 0..N-1 po usunieciu wierszy (wazne przy pozniejszym laczeniu kolumn)
-    if label == 0 and bkg_bm_min is not None:
-        raw = raw[raw["B_M"] >= bkg_bm_min].reset_index(drop=True)
-
-    # budujemy czysty DataFrame z cechami wejsciowymi (dziedziczy indeks z raw)
-    df = pd.DataFrame(index=raw.index)
-    df["B_M"] = raw["B_M"]  # pomocnicza kolumna do kontroli korelacji / mass sculpting
-    df["D_M"] = raw["D_M"]  # pomocnicza kolumna do kontroli korelacji z masa Ds
-    df["target"] = label  # etykieta klasy: 1 = sygnal (MC), 0 = tlo (sideband danych)
-
-    # 1. cechy, ktore juz maja rozsadne rozklady lub zostaly zlogarytmowane wczesniej
-    df["MIN_H_PT"] = raw["MIN_H_PT"]
-    df["MAX_H_PROBNN_GHOST"] = raw["MAX_H_PROBNN_GHOST"]
-    df["KS0_LOG_OWNPVVDRHO"] = raw["KS0_LOG_OWNPVVDRHO"]
-    df["KS0_LOG_OWNPV_CHI2NDOF"] = raw["KS0_LOG_OWNPV_CHI2NDOF"]
-    df["KS0_ETA"] = raw["KS0_ETA"]
-    df["MIN_Pi_KS0_PT"] = raw["MIN_Pi_KS0_PT"]
-    df["B_PT"] = raw["B_PT"]
-    df["D_PT"] = raw["D_PT"]
-    df["KS0_PT"] = raw["KS0_PT"]
-    df["Pi_Bachelor_PT"] = raw["Pi_Bachelor_PT"]
-    df["Pi_Bachelor_PROBNN_GHOST"] = raw["Pi_Bachelor_PROBNN_GHOST"]
-
-    # 2. zmienne chi2, IPCHI2 i FDCHI2 maja dlugie prawe ogony (od 0.1 do 10^5)
-    # logarytm sciaga te ogony; drzewa sa teoretycznie niezmiennicze na monotoniczne transformacje,
-    # ale w praktyce histogramowanie binow w XGBooscie (approx/hist) dziala duzo stabilniej po log
-    df["log_B_ENDV_CHI2NDOF"] = safe_log(raw["B_ENDV_CHI2NDOF"])
-    df["log_B_OWNPV_IPCHI2"] = safe_log(raw["B_OWNPV_IPCHI2"])
-    df["log_B_OWNPV_FDCHI2"] = safe_log(raw["B_OWNPV_FDCHI2"])
-    df["log_B_MAXDOCACHI2"] = safe_log(raw["B_MAXDOCACHI2"])
-    df["log_B_DTF_PV_CHI2DOF"] = safe_log(raw["B_DTF_PV_CHI2DOF"])
-    df["log_D_ENDV_CHI2NDOF"] = safe_log(raw["D_ENDV_CHI2NDOF"])
-    df["log_B_D_FDCHI2_ORIVX"] = safe_log(raw["B_D_FDCHI2_ORIVX"])
-    df["log_KS0_ENDV_CHI2NDOF"] = safe_log(raw["KS0_ENDV_CHI2NDOF"])
-    df["log_B_KS0_FDCHI2_ORIVX"] = safe_log(raw["B_KS0_FDCHI2_ORIVX"])
-    df["log_Pi_Bachelor_IPCHI2"] = safe_log(raw["Pi_Bachelor_OWNPV_IPCHI2"])
-
-    # feature engineering: bierzemy NAJMNIEJSZE IPCHI2 sposrod trzech hadronow z Ds (H1, H2, H3)
-    # fizyka: dla prawdziwego rozpadu Ds wszystkie 3 slady sa oderwane od PV, wiec nawet najslabszy (min) ma duze IPCHI2
-    # w tle kombinatorycznym zwykle przynajmniej jeden slad leci z PV -> min jest blisko zera
-    min_h_ipchi2 = np.minimum.reduce(
-        [raw["H1_OWNPV_IPCHI2"], raw["H2_OWNPV_IPCHI2"], raw["H3_OWNPV_IPCHI2"]]
-    )
-    df["log_MIN_H_IPCHI2"] = safe_log(min_h_ipchi2)
-
-    # 3. transformacje katowe DIRA dla Bs (wzgledem PV) oraz Ds i KS0 (wzgledem wierzcholka Bs)
-    df["t_B_OWNPV_DIRA"] = transform_dira(raw["B_OWNPV_DIRA"])
-    df["t_B_D_DIRA_ORIVX"] = transform_dira(raw["B_D_DIRA_ORIVX"])
-    df["t_B_KS0_DIRA_ORIVX"] = transform_dira(raw["B_KS0_DIRA_ORIVX"])
-
-    # na wszelki wypadek zamieniamy +/-inf na NaN, zeby nie wywalily korelacji ani wykresow
-    df.replace([np.inf, -np.inf], np.nan, inplace=True)
-    return df
 
 
 def print_mass_correlations(df, feature_cols, tag):
@@ -349,7 +200,7 @@ def plot_diagnostics(
     ax.set_title(f"Top 12 features: {run_tag}")
 
     plt.tight_layout()
-    plt.savefig(f"bdt_plots/diag_{run_tag}.png", dpi=150)
+    plt.savefig(BDT_PLOTS_DIR / f"diag_{run_tag}.png", dpi=150)
     plt.close(
         fig
     )  # zamykamy figure, zeby nie zasmiecac pamieci przy kolejnych iteracjach
@@ -451,7 +302,7 @@ def plot_mass_sculpting(df_oof, track):
     ax_bot.grid(alpha=0.25)
 
     plt.tight_layout()
-    plt.savefig(f"bdt_plots/sculpting_{track}.png", dpi=150)
+    plt.savefig(BDT_PLOTS_DIR / f"sculpting_{track}.png", dpi=150)
     plt.close(fig)
 
 
@@ -558,11 +409,13 @@ def plot_fom_scan(df_oof, track):
     ax.legend(fontsize=8)
 
     plt.tight_layout()
-    plt.savefig(f"bdt_plots/fom_{track}.png", dpi=150)
+    plt.savefig(BDT_PLOTS_DIR / f"fom_{track}.png", dpi=150)
     plt.close(fig)
 
 
 def train_for_track(track):
+    BDT_PLOTS_DIR.mkdir(parents=True, exist_ok=True)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
     print(f"\n==================== TRACK: {track} ====================")
     cfg = TRACK_CONFIGS[track]
 
@@ -584,7 +437,7 @@ def train_for_track(track):
     )
 
     # jawnie wyrzucamy masy i target z listy cech wejsciowych X - to gwarancja, ze model nie widzi masy
-    feature_cols = [c for c in df_even.columns if c not in ("B_M", "D_M", "target")]
+    feature_cols = get_feature_cols(df_even)
     print(
         f"[{track}] (bkg B_M >= {BKG_BM_MIN:.0f} MeV) "
         f"even: sig={(df_even['target']==1).sum()}, bkg={(df_even['target']==0).sum()} | "
@@ -663,7 +516,7 @@ def train_for_track(track):
         )
 
         # zapis wytrenowanego modelu w czytelnym, przenosnym formacie JSON (ladowany pozniej w apply_bdt.py)
-        model.save_model(f"bdt_models/{run_tag}.json")
+        model.save_model(str(MODELS_DIR / f"{run_tag}.json"))
         summary.append((run_tag, model.best_iteration, auc_tr, auc_te, ks_sig, ks_bkg))
 
         # zapisujemy TYLKO predykcje na zbiorze testowym (df_te), zeby zlozyc bezstronny zbior OOF

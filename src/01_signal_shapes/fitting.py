@@ -1,13 +1,16 @@
 import argparse
-import os
 import sys
+from pathlib import Path
 import ROOT
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common.config import SIGNAL_MC_DATASETS as DATASETS, SIGNAL_PLOTS_DIR
 
 # wyciszenie logow roofita i tryb wsadowy (bez wyskakujacych okienek)
 ROOT.RooMsgService.instance().setGlobalKillBelow(ROOT.RooFit.WARNING)
 ROOT.gROOT.SetBatch(True)
 
-os.makedirs("fity/przejsciowy", exist_ok=True)
+SIGNAL_PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 
 # biblioteka czastek (parametry fizyczne i okna masowe)
 PARTICLES = {
@@ -110,69 +113,7 @@ MODELS = {
     },
 }
 
-# konfiguracja zestawow plikow dla 'new' (even/odd) i 'old' (magup/magdown)
-DATASETS = {
-    "new": [
-        {
-            "id": "DD_even",
-            "file": "sig_all_vars_DD_even.root",
-            "tree": "DecayTree",
-            "track": "DD",
-            "subtag": "even",
-        },
-        {
-            "id": "DD_odd",
-            "file": "sig_all_vars_DD_odd.root",
-            "tree": "DecayTree",
-            "track": "DD",
-            "subtag": "odd",
-        },
-        {
-            "id": "LL_even",
-            "file": "sig_all_vars_LL_even.root",
-            "tree": "DecayTree",
-            "track": "LL",
-            "subtag": "even",
-        },
-        {
-            "id": "LL_odd",
-            "file": "sig_all_vars_LL_odd.root",
-            "tree": "DecayTree",
-            "track": "LL",
-            "subtag": "odd",
-        },
-    ],
-    "old": [
-        {
-            "id": "DD_magup",
-            "file": "Bs_DsKstar_magup.root",
-            "tree": "DD_KKpi/DecayTree",
-            "track": "DD",
-            "subtag": "magup",
-        },
-        {
-            "id": "LL_magup",
-            "file": "Bs_DsKstar_magup.root",
-            "tree": "LL_KKpi/DecayTree",
-            "track": "LL",
-            "subtag": "magup",
-        },
-        {
-            "id": "DD_magdown",
-            "file": "Bs_DsKstar_magdown.root",
-            "tree": "DD_KKpi/DecayTree",
-            "track": "DD",
-            "subtag": "magdown",
-        },
-        {
-            "id": "LL_magdown",
-            "file": "Bs_DsKstar_magdown.root",
-            "tree": "LL_KKpi/DecayTree",
-            "track": "LL",
-            "subtag": "magdown",
-        },
-    ],
-}
+# konfiguracja zestawow plikow (DATASETS) pochodzi z src/common/config.py
 
 # nadpisania specyficzne dla konkretnej pary (czastka, model)
 # odpalaja sie tylko wtedy gdy oba klucze pasuja, dla innych modeli sa ignorowane
@@ -429,7 +370,7 @@ def build_signal_model(mass_roo, part_cfg, model_cfg, suffix=""):
 
 
 def run_fit(mc_type, file_cfg, part_name, part_cfg, model_name, model_cfg):
-    file_name = file_cfg["file"]
+    file_name = str(file_cfg["file"])
     tree_path = file_cfg["tree"]
     track = file_cfg["track"]
     subtag = file_cfg["subtag"]
@@ -607,7 +548,7 @@ def run_fit(mc_type, file_cfg, part_name, part_cfg, model_name, model_cfg):
     line.Draw("SAME")
 
     out_name = f"30_{prefix}_{part_name}_{subtag}_{track}.png"
-    canvas.SaveAs(f"fity/przejsciowy/{out_name}")
+    canvas.SaveAs(str(SIGNAL_PLOTS_DIR / out_name))
     file.Close()
 
     return {
@@ -627,7 +568,7 @@ class CustomParser(argparse.ArgumentParser):
     def format_help(self):
         return (
             "\n"
-            "usage: python3 hypatia.py <particles> <models> [-m MC] [-s SAMPLE]\n"
+            "usage: python3 src/01_signal_shapes/fitting.py <particles> <models> [-m MC] [-s SAMPLE]\n"
             "\n"
             "required (any order, space-separated or 'all'):\n"
             f"  particles : {', '.join(PARTICLES.keys())}, all\n"
@@ -641,9 +582,9 @@ class CustomParser(argparse.ArgumentParser):
             "                  DD_magdown, LL_magdown (default: all)\n"
             "\n"
             "examples:\n"
-            "  python3 hypatia.py B hypatia_tails\n"
-            "  python3 hypatia.py KS0 D crystal_ball double_gauss -m old -s LL\n"
-            "  python3 hypatia.py all breit_wigner -s DD_even\n"
+            "  python3 src/01_signal_shapes/fitting.py B hypatia_tails\n"
+            "  python3 src/01_signal_shapes/fitting.py KS0 D crystal_ball double_gauss -m old -s LL\n"
+            "  python3 src/01_signal_shapes/fitting.py all breit_wigner -s DD_even\n"
             "\n"
         )
 
