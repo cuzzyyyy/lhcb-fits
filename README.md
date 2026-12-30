@@ -1,6 +1,6 @@
 # LHCb — analiza rozpadu $B_s^0 \to D_s^\mp K^{*\pm}$
 
-Repozytorium pracy w kole naukowym na Wydziale Fizyki i Informatyki Stosowanej AGH, dotyczące modelowania sygnału MC (RooFit), selekcji GBDT oraz badania teł fizycznych dla kaskadowego rozpadu mezonu $B_s^0 \to D_s^\mp K^{*\pm}$ w eksperymencie LHCb (kategorie śladów `DD`/`LL`, podział `even`/`odd`).
+Repozytorium pracy na Wydziale Fizyki i Informatyki Stosowanej AGH, dotyczące modelowania sygnału MC (RooFit), selekcji GBDT oraz badania teł fizycznych dla kaskadowego rozpadu mezonu $B_s^0 \to D_s^\mp K^{*\pm}$ w eksperymencie LHCb (kategorie śladów `DD`/`LL`, podział `even`/`odd`).
 
 ## Struktura projektu
 
